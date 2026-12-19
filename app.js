@@ -8,10 +8,10 @@ async function openFiles(list){ for(const f of list) await openFile(f); }
 
 async function openFile(file){
   if(!file||file.type!=="application/pdf") return alert(`"${file?file.name:"This file"}" is not a PDF.`);
-  let pdf;
-  try{ pdf=await pdfjsLib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise; }
+  let pdf, bytes;
+  try{ bytes=new Uint8Array(await file.arrayBuffer()); pdf=await pdfjsLib.getDocument({data:bytes.slice()}).promise; }
   catch(e){ return alert(`"${file.name}" couldn't be opened. It may be damaged or password-protected.`); }
-  const d={id:nextId++,name:file.name,pdf,scale:1,pages:[],texts:[],term:"",q:"",hitsText:"",hitPages:[],hi:-1,cur:1,top:0,ann:[],undo:[],redo:[],sel:null,
+  const d={id:nextId++,name:file.name,pdf,bytes,saved:"[]",scale:1,pages:[],texts:[],term:"",q:"",hitsText:"",hitPages:[],hi:-1,cur:1,top:0,ann:[],undo:[],redo:[],sel:null,
     view:el("div","pane"),side:el("div","tpane")};
   $("viewer").appendChild(d.view); $("thumbs").appendChild(d.side);
   d.view.addEventListener("scroll",()=>onScroll(d),{passive:true});
@@ -22,6 +22,7 @@ async function openFile(file){
 }
 
 function closeDoc(d){
+  if(dirty(d)&&!confirm(`"${d.name}" has unsaved annotations. Close it anyway?`)) return;
   const i=docs.indexOf(d);
   d.closed=true; d.io&&d.io.disconnect(); d.tio&&d.tio.disconnect(); d.pdf.destroy();
   d.view.remove(); d.side.remove(); docs.splice(i,1);
@@ -43,7 +44,7 @@ function renderTabs(){
     const tab=el("div","tab"+(d===act?" on":""));
     const b=el("button","tname"); b.textContent=d.name; b.title=d.name; b.onclick=()=>activate(d);
     const x=el("button","x"); x.textContent="×"; x.setAttribute("aria-label","Close "+d.name); x.title="Close"; x.onclick=e=>{e.stopPropagation();closeDoc(d);};
-    tab.append(b,x); t.appendChild(tab);
+    d.tabEl=tab; tab.classList.toggle("dirty",dirty(d)); tab.append(b,x); t.appendChild(tab);
   });
   const n=el("button","newtab"); n.textContent="+"; n.title="Open another PDF"; n.setAttribute("aria-label","Open another PDF");
   n.onclick=()=>$("file").click(); t.appendChild(n);
@@ -176,6 +177,7 @@ function shift(a,dx,dy){
 }
 
 function draw(d,i){
+  updDot(d);
   const o=d.pages[i-1]; if(!o) return; const s=o.svg; s.replaceChildren();
   d.ann.filter(a=>a.page===i).forEach(a=>{
     const g=S("g",{"data-id":a.id}), c=a.color;
@@ -331,3 +333,61 @@ $("color").addEventListener("change",e=>{
   snap(act); a.color=e.target.value; draw(act,a.page);
 });
 setTool("select");
+
+/* ---------- saving: writes annotations into a copy of the PDF ---------- */
+const hex=h=>PDFLib.rgb(parseInt(h.slice(1,3),16)/255,parseInt(h.slice(3,5),16)/255,parseInt(h.slice(5,7),16)/255);
+const dirty=d=>JSON.stringify(d.ann)!==d.saved;
+const updDot=d=>d.tabEl&&d.tabEl.classList.toggle("dirty",dirty(d));
+const clean=t=>t.replace(/[^\x20-\x7E\xA0-\xFF\n]/g,"?");
+addEventListener("beforeunload",e=>{ if(docs.some(dirty)){e.preventDefault();e.returnValue="";} });
+
+async function saveDoc(d){
+  if(!d) return;
+  const btn=$("save"); btn.disabled=true; btn.textContent="Saving…";
+  try{
+    const pd=await PDFLib.PDFDocument.load(d.bytes), font=await pd.embedFont(PDFLib.StandardFonts.Helvetica), pgs=pd.getPages(), vps={};
+    for(const a of d.ann){
+      const pg=pgs[a.page-1]; if(!pg) continue;
+      const vp=vps[a.page]||(vps[a.page]=(await d.pdf.getPage(a.page)).getViewport({scale:1}));
+      const P=(x,y)=>vp.convertToPdfPoint(x,y), col=hex(a.color);
+      const poly=(pts,o,closed)=>pg.drawSvgPath(pts.map((p,i)=>{const q=P(p[0],p[1]);return `${i?"L":"M"} ${q[0]} ${-q[1]}`;}).join(" ")+(closed?" Z":""),{x:0,y:0,...o});
+      const box=(x,y,w,h)=>[[x,y],[x+w,y],[x+w,y+h],[x,y+h]];
+      if(a.rects) a.rects.forEach(([x,y,w,h])=>{
+        if(a.type==="hl") poly(box(x,y,w,h),{color:col,opacity:.4,blendMode:PDFLib.BlendMode.Multiply},true);
+        else{ const yy=a.type==="ul"?y+h-1:y+h/2; poly([[x,yy],[x+w,yy]],{borderColor:col,borderWidth:1.5},false); }
+      });
+      else if(a.type==="pen") poly(a.pts,{borderColor:col,borderWidth:2,borderLineCap:PDFLib.LineCapStyle.Round},false);
+      else if(a.type==="rect") poly(box(a.x,a.y,a.w,a.h),{borderColor:col,borderWidth:2},true);
+      else if(a.type==="ellipse"){
+        const pts=[]; for(let k=0;k<48;k++){const t=k/48*2*Math.PI;pts.push([a.x+a.w/2+a.w/2*Math.cos(t),a.y+a.h/2+a.h/2*Math.sin(t)]);}
+        poly(pts,{borderColor:col,borderWidth:2},true);
+      }
+      else if(a.type==="text"){
+        const lines=[];
+        clean(a.text).split("\n").forEach(par=>{ let ln="";
+          par.split(" ").forEach(w=>{ const t=ln?ln+" "+w:w; if(ln&&font.widthOfTextAtSize(t,14)>a.w-4){lines.push(ln);ln=w;} else ln=t; });
+          lines.push(ln); });
+        lines.forEach((ln,k)=>{
+          if(18.2*k+18>a.h+4) return;
+          const q=P(a.x+2,a.y+15+18.2*k);
+          pg.drawText(ln,{x:q[0],y:q[1],size:14,font,color:col,rotate:PDFLib.degrees(vp.rotation)});
+        });
+      }
+      else if(a.type==="note"){
+        poly(box(a.x,a.y,22,22),{color:col,borderColor:hex("#555555"),borderWidth:.8},true);
+        try{
+          const p1=P(a.x,a.y), p2=P(a.x+22,a.y+22), ctx=pd.context;
+          const an=ctx.obj({Type:"Annot",Subtype:"Text",Name:"Note",F:4,C:[1,.83,0],Contents:PDFLib.PDFString.of(clean(a.text)),
+            Rect:[Math.min(p1[0],p2[0]),Math.min(p1[1],p2[1]),Math.max(p1[0],p2[0]),Math.max(p1[1],p2[1])]});
+          pg.node.addAnnot(ctx.register(an));
+        }catch(e){}
+      }
+    }
+    const blob=new Blob([await pd.save()],{type:"application/pdf"}), u=URL.createObjectURL(blob), l=document.createElement("a");
+    l.href=u; l.download=d.name.replace(/\.pdf$/i,"")+"-annotated.pdf"; l.click(); setTimeout(()=>URL.revokeObjectURL(u),4000);
+    d.saved=JSON.stringify(d.ann); updDot(d);
+  }catch(e){ console.error(e); alert("Couldn't save this PDF: "+e.message); }
+  finally{ btn.disabled=false; btn.textContent="Download PDF"; }
+}
+$("save").onclick=()=>saveDoc(act);
+document.addEventListener("keydown",e=>{ if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="s"&&act){e.preventDefault();saveDoc(act);} });
