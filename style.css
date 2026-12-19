@@ -56,3 +56,6 @@ body.empty .annbar{display:none}
 body[data-tool=select] .ann [data-id]{pointer-events:all;cursor:move}
 body[data-tool=select] .ann [data-handle]{pointer-events:all;cursor:nwse-resize}
 body:is([data-tool=pen],[data-tool=rect],[data-tool=ellipse],[data-tool=text],[data-tool=note]) .ann{pointer-events:all;cursor:crosshair;touch-action:none}
+.annbar .primary{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+.annbar .primary:disabled{opacity:.6;cursor:wait}
+.tab.dirty .tname::after{content:" •";color:var(--acc)}
